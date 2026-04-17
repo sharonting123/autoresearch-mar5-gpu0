@@ -2,6 +2,8 @@
 Autoresearch pretraining script. Single-GPU, single-file.
 Cherry-picked and simplified from nanochat.
 Usage: uv run train.py
+
+After a successful run, metrics are written to train_results_<YYYYMMDD_HHMMSS>_utc.json next to this file.
 """
 
 import os
@@ -9,9 +11,11 @@ os.environ["PYTORCH_ALLOC_CONF"] = "expandable_segments:True"
 os.environ["HF_HUB_DISABLE_PROGRESS_BARS"] = "1"
 
 import gc
+import json
 import math
 import time
 from dataclasses import dataclass, asdict
+from datetime import datetime, timezone
 
 import torch
 import torch.nn as nn
@@ -24,6 +28,8 @@ repo = "varunneal/flash-attention-3" if cap == (9, 0) else "kernels-community/fl
 fa3 = get_kernel(repo).flash_attn_interface
 
 from prepare import MAX_SEQ_LEN, TIME_BUDGET, Tokenizer, make_dataloader, evaluate_bpb
+
+TRAIN_DTYPE = torch.bfloat16
 
 # ---------------------------------------------------------------------------
 # GPT Model
@@ -88,7 +94,9 @@ class CausalSelfAttention(nn.Module):
 
         cos, sin = cos_sin
         q, k = apply_rotary_emb(q, cos, sin), apply_rotary_emb(k, cos, sin)
-        q, k = norm(q), norm(k)
+        # Keep attention inputs in low precision for FlashAttention kernels.
+        q, k = norm(q).to(TRAIN_DTYPE), norm(k).to(TRAIN_DTYPE)
+        v = v.to(TRAIN_DTYPE)
 
         y = fa3.flash_attn_func(q, k, v, causal=True, window_size=window_size)
         y = y.contiguous().view(B, T, -1)
@@ -176,9 +184,9 @@ class GPT(nn.Module):
         cos, sin = self._precompute_rotary_embeddings(self.rotary_seq_len, head_dim)
         self.cos, self.sin = cos, sin
         # Cast embeddings to bf16
-        self.transformer.wte.to(dtype=torch.bfloat16)
+        self.transformer.wte.to(dtype=TRAIN_DTYPE)
         for ve in self.value_embeds.values():
-            ve.to(dtype=torch.bfloat16)
+            ve.to(dtype=TRAIN_DTYPE)
 
     def _precompute_rotary_embeddings(self, seq_len, head_dim, base=10000, device=None):
         if device is None:
@@ -188,7 +196,7 @@ class GPT(nn.Module):
         t = torch.arange(seq_len, dtype=torch.float32, device=device)
         freqs = torch.outer(t, inv_freq)
         cos, sin = freqs.cos(), freqs.sin()
-        cos, sin = cos.bfloat16(), sin.bfloat16()
+        cos, sin = cos.to(TRAIN_DTYPE), sin.to(TRAIN_DTYPE)
         cos, sin = cos[None, :, None, :], sin[None, :, None, :]
         return cos, sin
 
@@ -448,7 +456,10 @@ FINAL_LR_FRAC = 0.0     # final LR as fraction of initial
 
 # Model size
 DEPTH = 8               # number of transformer layers
-DEVICE_BATCH_SIZE = 128  # per-device batch size (reduce if OOM)
+DEVICE_BATCH_SIZE = 64  # per-device batch size (reduce if OOM)
+
+# Run summaries are written under this directory as train_results_<timestamp>_utc.json
+SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 
 # ---------------------------------------------------------------------------
 # Setup: tokenizer, model, optimizer, dataloader
@@ -459,7 +470,7 @@ torch.manual_seed(42)
 torch.cuda.manual_seed(42)
 torch.set_float32_matmul_precision("high")
 device = torch.device("cuda")
-autocast_ctx = torch.amp.autocast(device_type="cuda", dtype=torch.bfloat16)
+autocast_ctx = torch.amp.autocast(device_type="cuda", dtype=TRAIN_DTYPE)
 H100_BF16_PEAK_FLOPS = 989.5e12
 
 tokenizer = Tokenizer.from_directory()
@@ -628,3 +639,31 @@ print(f"total_tokens_M:   {total_tokens / 1e6:.1f}")
 print(f"num_steps:        {step}")
 print(f"num_params_M:     {num_params / 1e6:.1f}")
 print(f"depth:            {DEPTH}")
+
+_finished = datetime.now(timezone.utc)
+_results_stamp = _finished.strftime("%Y%m%d_%H%M%S")
+results_path = os.path.join(SCRIPT_DIR, f"train_results_{_results_stamp}_utc.json")
+
+results = {
+    "finished_at_utc": _finished.isoformat(),
+    "results_file": os.path.basename(results_path),
+    "val_bpb": float(val_bpb),
+    "training_seconds": float(total_training_time),
+    "total_seconds": float(t_end - t_start),
+    "startup_seconds": float(startup_time),
+    "peak_vram_mb": float(peak_vram_mb),
+    "mfu_percent": float(steady_state_mfu),
+    "total_tokens_M": float(total_tokens / 1e6),
+    "num_steps": int(step),
+    "num_params_M": float(num_params / 1e6),
+    "depth": int(DEPTH),
+    "time_budget_s": int(TIME_BUDGET),
+    "total_batch_size_tokens": int(TOTAL_BATCH_SIZE),
+    "device_batch_size": int(DEVICE_BATCH_SIZE),
+    "max_seq_len": int(MAX_SEQ_LEN),
+    "model_config": asdict(config),
+}
+with open(results_path, "w", encoding="utf-8") as f:
+    json.dump(results, f, indent=2, ensure_ascii=False)
+    f.write("\n")
+print(f"saved:            {results_path}")
