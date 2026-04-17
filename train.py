@@ -444,7 +444,7 @@ WINDOW_PATTERN = "SSSL" # sliding window pattern: L=full, S=half context
 
 # Optimization
 TOTAL_BATCH_SIZE = 2**18 # exp18: only total batch 2**19->2**18 (single knob; ~262K tok/step)
-EMBEDDING_LR = 0.72     # learning rate for token embeddings (Adam) — exp: slightly higher for 5m run
+EMBEDDING_LR = 0.74     # exp21: only EMBEDDING_LR 0.72->0.74 (single knob)
 UNEMBEDDING_LR = 0.0035 # exp17: only UNEMBEDDING_LR 0.004->0.0035 (single knob)
 MATRIX_LR = 0.05        # learning rate for matrix parameters (Muon)
 SCALAR_LR = 0.5         # learning rate for per-layer scalars (Adam)
